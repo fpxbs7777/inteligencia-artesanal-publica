@@ -1,0 +1,346 @@
+//@version=6
+// ---------------------------------------------------------------------
+// Rango proyectado por Montecarlo
+// ---------------------------------------------------------------------
+// Que hace: simula N escenarios (bootstrap empirico de los retornos
+// historicos o normal parametrica) y dibuja el rango de confianza para
+// el horizonte elegido, con niveles, sesgo direccional y ajuste
+// opcional a volatilidad reciente. Pensado para estimar donde puede
+// estar el precio en X barras (por ejemplo, el DTE de una opcion).
+// Timeframe: diario. El horizonte se cuenta en barras.
+// Como cargarlo: Pine Editor > pegar > "Anadir al grafico".
+// ---------------------------------------------------------------------
+indicator("MC Range & Niveles | Distribución Empírica + Montecarlo", shorttitle="MC Range", overlay=true, max_bars_back=5000, max_boxes_count=100, max_lines_count=100, max_labels_count=100)
+
+// ============================== INPUTS ==============================
+G1 = "1. Datos y horizonte"
+useVis   = input.bool(true, "Muestra = barras visibles en el gráfico", group=G1)
+lookback = input.int(252, "Ventana manual (si no usás barras visibles)", minval=30, maxval=4900, group=G1)
+horizon  = input.int(5, "Horizonte (barras ≈ DTE)", minval=1, maxval=60, group=G1)
+factor   = input.int(252, "Barras por año (252 D / 52 W / 12 M)", minval=1, group=G1)
+
+G2 = "2. Montecarlo"
+modo     = input.string("Bootstrap empírico", "Método", options=["Bootstrap empírico", "Normal paramétrica"], group=G2)
+nSims    = input.int(1500, "Simulaciones", minval=200, maxval=3000, step=100, group=G2)
+conf     = input.float(90.0, "Confianza del rango (%)", minval=50.0, maxval=99.0, step=1.0, group=G2)
+driftW   = input.float(0.5, "Peso del drift histórico (0 = neutral, 1 = pleno)", minval=0.0, maxval=1.0, step=0.1, group=G2)
+useFHS   = input.bool(false, "Reescalar a volatilidad reciente", group=G2)
+volShort = input.int(20, "Ventana de vol. reciente", minval=5, maxval=100, group=G2)
+seed     = input.int(12345, "Semilla (0 = aleatoria)", minval=0, group=G2)
+
+G3 = "3. Señal y opciones"
+biasTh = input.float(55.0, "Umbral de sesgo direccional (%)", minval=50.0, maxval=90.0, step=1.0, group=G3)
+ivIn   = input.float(0.0, "IV ATM anual (%) — 0 = no usar", minval=0.0, step=0.5, group=G3)
+
+G4 = "4. Visual"
+showBox   = input.bool(true, "Mostrar rango (cajas)", group=G4)
+showHist  = input.bool(true, "Mostrar perfil de distribución", group=G4)
+histW     = input.int(10, "Ancho del perfil (barras)", minval=3, maxval=30, group=G4)
+showStats = input.bool(true, "Mostrar tabla de estadísticas", group=G4)
+tblPosStr = input.string("Arriba derecha", "Posición de tabla", options=["Arriba derecha", "Arriba izquierda", "Abajo derecha", "Abajo izquierda"], group=G4)
+colUp     = input.color(#26a69a, "Color alcista", group=G4)
+colDn     = input.color(#ef5350, "Color bajista", group=G4)
+colNeu    = input.color(#b2b5be, "Color neutral", group=G4)
+
+// ============================== HELPERS ==============================
+f_pos(s) =>
+    s == "Arriba derecha" ? position.top_right : s == "Arriba izquierda" ? position.top_left : s == "Abajo derecha" ? position.bottom_right : position.bottom_left
+
+var table tbl = table.new(f_pos(tblPosStr), 2, 34, bgcolor=color.new(#131722, 8), border_width=1, border_color=color.new(color.gray, 75))
+
+f_rand(k) =>
+    seed > 0 ? math.random(0.0, 1.0, seed + k) : math.random(0.0, 1.0)
+
+f_pct(arr, p) =>
+    array.percentile_linear_interpolation(arr, p)
+
+f_num(x) =>
+    str.tostring(x, "0.00")
+
+f_chg(x, base) =>
+    (x / base - 1.0) * 100.0
+
+f_lvl(x, base) =>
+    c = f_chg(x, base)
+    str.tostring(x, format.mintick) + " (" + (c >= 0 ? "+" : "") + f_num(c) + "%)"
+
+f_line(x1, y, x2, col, sty, w) =>
+    line.new(x1, y, x2, y, color=col, style=sty, width=w)
+
+f_label(x, y, txt, col) =>
+    label.new(x, y, txt, style=label.style_label_left, color=color.new(col, 85), textcolor=col, size=size.small)
+
+f_row(r, k, v, c) =>
+    table.cell(tbl, 0, r, k, text_color=color.new(color.white, 25), text_halign=text.align_left, text_size=size.small, bgcolor=color.new(#131722, 8))
+    table.cell(tbl, 1, r, v, text_color=c, text_halign=text.align_right, text_size=size.small, bgcolor=color.new(#131722, 8))
+
+f_hdr(r, t) =>
+    table.cell(tbl, 0, r, t, text_color=color.white, text_halign=text.align_left, text_size=size.small, bgcolor=color.new(#2962ff, 35))
+    table.cell(tbl, 1, r, "", bgcolor=color.new(#2962ff, 35))
+
+// ============================== VENTANA VISIBLE ==============================
+// off  = barras entre la última barra del gráfico y la última barra visible
+// nVis = cantidad de barras visibles en pantalla
+int off = 0
+int nVis = 0
+if barstate.islast and useVis
+    leftT = chart.left_visible_bar_time
+    rightT = chart.right_visible_bar_time
+    maxScan = math.min(bar_index, 4990)
+    for i = 0 to maxScan
+        t = time[i]
+        if t > rightT
+            off += 1
+        else if t >= leftT
+            nVis += 1
+        else
+            break
+
+// nS = cantidad de retornos de la muestra (n precios -> n-1 retornos)
+int nS = useVis ? nVis - 1 : math.min(lookback, bar_index - 1)
+
+// ============================== MUESTRA INSUFICIENTE ==============================
+if barstate.islast and nS < 30
+    for l in line.all
+        line.delete(l)
+    for b in box.all
+        box.delete(b)
+    for lb in label.all
+        label.delete(lb)
+    table.clear(tbl, 0, 0, 1, 33)
+    f_hdr(0, "MUESTRA INSUFICIENTE")
+    f_row(1, "Barras visibles", str.tostring(nVis), colDn)
+    f_row(2, "Mínimo requerido", "31 barras (ampliá el zoom)", colNeu)
+
+// ============================== CÁLCULO (solo última barra) ==============================
+if barstate.islast and bar_index > 40 and nS >= 30
+    for l in line.all
+        line.delete(l)
+    for b in box.all
+        box.delete(b)
+    for lb in label.all
+        label.delete(lb)
+
+    price = close[off]
+
+    // ---- Retornos de la ventana (simples para estadísticas, log para simulación) ----
+    rets = array.new_float()
+    lrets = array.new_float()
+    for i = 0 to nS - 1
+        array.push(rets, close[off + i] / close[off + i + 1] - 1.0)
+        array.push(lrets, math.log(close[off + i] / close[off + i + 1]))
+
+    // ---- Estadísticas empíricas ----
+    meanR = array.avg(rets)
+    sdR = array.stdev(rets, false)
+    meanA = meanR * factor
+    volA = sdR * math.sqrt(factor)
+    sharpe = volA > 0 ? meanA / volA : 0.0
+    var95 = f_pct(rets, 5.0)
+
+    m2 = 0.0
+    m3 = 0.0
+    m4 = 0.0
+    sumNeg = 0.0
+    cntNeg = 0
+    sumPos = 0.0
+    cntPos = 0
+    for x in rets
+        d = x - meanR
+        m2 += d * d
+        m3 += d * d * d
+        m4 += d * d * d * d
+        if x < 0
+            sumNeg += x
+            cntNeg += 1
+        if x > 0
+            sumPos += x
+            cntPos += 1
+    v2 = m2 / nS
+    skew = v2 > 0 ? (m3 / nS) / math.pow(v2, 1.5) : 0.0
+    kurt = v2 > 0 ? (m4 / nS) / (v2 * v2) - 3.0 : 0.0
+    jb = nS / 6.0 * (skew * skew + kurt * kurt / 4.0)
+    pJB = math.exp(-jb / 2.0)
+    isNorm = pJB > 0.05
+
+    maxLoss = price * var95
+    expLoss = cntNeg > 0 ? price * sumNeg / cntNeg : 0.0
+    expGain = cntPos > 0 ? price * sumPos / cntPos : 0.0
+    maxGain = price * array.max(rets)
+    likely = price * array.median(rets)
+    diagOk = meanA > 0 and sharpe > 1 and volA < 0.2 and var95 > -0.2
+
+    // ---- Montecarlo ----
+    muL = array.avg(lrets)
+    sdL = array.stdev(lrets, false)
+    vs = math.min(volShort, nS)
+    sdS = array.stdev(array.slice(lrets, 0, vs), false)
+    scale = (useFHS and sdL > 0) ? sdS / sdL : 1.0
+    dr = driftW * muL
+    isBoot = modo == "Bootstrap empírico"
+
+    terms = array.new_float(nSims, 0.0)
+    cums = array.new_float(nSims, 0.0)
+    maxs = array.new_float(nSims, 0.0)
+    mins = array.new_float(nSims, 0.0)
+
+    for s = 0 to nSims - 1
+        cum = 0.0
+        hi = 0.0
+        lo = 0.0
+        for t = 1 to horizon
+            lr = 0.0
+            if isBoot
+                idx = math.min(int(f_rand(0) * nS), nS - 1)
+                lr := (array.get(lrets, idx) - muL) * scale + dr
+            else
+                u1 = math.max(f_rand(0), 1e-12)
+                u2 = f_rand(1)
+                z = math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
+                lr := dr + sdL * scale * z
+            cum += lr
+            hi := math.max(hi, cum)
+            lo := math.min(lo, cum)
+        array.set(cums, s, cum)
+        array.set(terms, s, price * math.exp(cum))
+        array.set(maxs, s, price * math.exp(hi))
+        array.set(mins, s, price * math.exp(lo))
+
+    a = (100.0 - conf) / 2.0
+    loP = f_pct(terms, a)
+    hiP = f_pct(terms, 100.0 - a)
+    p25 = f_pct(terms, 25.0)
+    p50 = f_pct(terms, 50.0)
+    p75 = f_pct(terms, 75.0)
+    p16 = f_pct(terms, 15.87)
+    p84 = f_pct(terms, 84.13)
+    medHi = f_pct(maxs, 50.0)
+    medLo = f_pct(mins, 50.0)
+    meanTerm = array.avg(terms)
+    sdTerm = array.stdev(cums, false)
+
+    upCnt = 0
+    touchHi = 0
+    touchLo = 0
+    madSum = 0.0
+    for s = 0 to nSims - 1
+        if array.get(terms, s) > price
+            upCnt += 1
+        if array.get(maxs, s) >= hiP
+            touchHi += 1
+        if array.get(mins, s) <= loP
+            touchLo += 1
+        madSum += math.abs(array.get(terms, s) - price)
+    pUp = upCnt * 100.0 / nSims
+    pTouchHi = touchHi * 100.0 / nSims
+    pTouchLo = touchLo * 100.0 / nSims
+    mad = madSum / nSims
+
+    // ---- Sesgo y próximo nivel ----
+    bias = pUp >= biasTh ? "ALCISTA" : pUp <= 100.0 - biasTh ? "BAJISTA" : "NEUTRAL"
+    bc = bias == "ALCISTA" ? colUp : bias == "BAJISTA" ? colDn : colNeu
+    nextTxt = bias == "ALCISTA" ? f_lvl(medHi, price) : bias == "BAJISTA" ? f_lvl(medLo, price) : "↑ " + f_lvl(medHi, price) + "  ↓ " + f_lvl(medLo, price)
+
+    // ---- Dibujo (anclado a la última barra visible) ----
+    x0 = bar_index - off
+    x1 = x0 + horizon
+    xr = x1 + (showHist ? histW + 1 : 1)
+
+    if showBox
+        box.new(x0, hiP, x1, loP, border_color=color.new(bc, 40), bgcolor=color.new(bc, 90))
+        box.new(x0, p75, x1, p25, border_color=color.new(bc, 60), bgcolor=color.new(bc, 80))
+        f_line(x0, p84, x1, color.new(colNeu, 50), line.style_dotted, 1)
+        f_line(x0, p16, x1, color.new(colNeu, 50), line.style_dotted, 1)
+
+    f_line(x0, price, xr, color.new(colNeu, 30), line.style_dotted, 1)
+    f_line(x0, p50, xr, bc, line.style_solid, 2)
+    f_line(x0, hiP, xr, colUp, line.style_dashed, 1)
+    f_line(x0, loP, xr, colDn, line.style_dashed, 1)
+    f_line(x0, medHi, xr, color.new(colUp, 30), line.style_dotted, 1)
+    f_line(x0, medLo, xr, color.new(colDn, 30), line.style_dotted, 1)
+
+    f_label(xr, p50, "Mediana " + f_lvl(p50, price), bc)
+    f_label(xr, hiP, "P" + str.tostring(100.0 - a, "0.#") + " " + f_lvl(hiP, price), colUp)
+    f_label(xr, loP, "P" + str.tostring(a, "0.#") + " " + f_lvl(loP, price), colDn)
+    f_label(xr, medHi, "Próx. nivel ↑ " + f_lvl(medHi, price), color.new(colUp, 20))
+    f_label(xr, medLo, "Próx. nivel ↓ " + f_lvl(medLo, price), color.new(colDn, 20))
+
+    if ivIn > 0
+        ivMove = price * ivIn / 100.0 * math.sqrt(horizon / factor)
+        f_line(x0, price + ivMove, x1, color.orange, line.style_dotted, 1)
+        f_line(x0, price - ivMove, x1, color.orange, line.style_dotted, 1)
+
+    label.new(x0 + int(horizon / 2), hiP, bias + " | P(sube) " + f_num(pUp) + "% | med " + (f_chg(p50, price) >= 0 ? "+" : "") + f_num(f_chg(p50, price)) + "%", style=label.style_label_down, color=bc, textcolor=color.white, size=size.small)
+
+    // ---- Perfil de distribución del precio terminal ----
+    if showHist
+        nb = 20
+        lo1 = f_pct(terms, 1.0)
+        hi1 = f_pct(terms, 99.0)
+        bw = (hi1 - lo1) / nb
+        if bw > 0
+            cnts = array.new_int(nb, 0)
+            for s = 0 to nSims - 1
+                k = int(math.floor((array.get(terms, s) - lo1) / bw))
+                if k >= 0 and k < nb
+                    array.set(cnts, k, array.get(cnts, k) + 1)
+            mx = array.max(cnts)
+            if mx > 0
+                for k = 0 to nb - 1
+                    c = array.get(cnts, k)
+                    w = int(math.round(c / mx * histW))
+                    if w >= 1
+                        blo = lo1 + k * bw
+                        bhi = blo + bw
+                        mid = (blo + bhi) / 2.0
+                        box.new(x1, bhi, x1 + w, blo, border_color=na, bgcolor=color.new(mid >= price ? colUp : colDn, 55))
+
+    // ---- Tabla ----
+    if showStats
+        mcSig = sdTerm * math.sqrt(factor / horizon) * 100.0
+        ivRatio = (ivIn > 0 and mcSig > 0) ? ivIn / mcSig : 0.0
+        ivTxt = ivIn > 0 ? "IV " + f_num(ivIn) + "% vs MC " + f_num(mcSig) + "%" : "σ anual MC " + f_num(mcSig) + "%"
+        ivVer = ivIn <= 0 ? "Cargá IV ATM" : ivRatio > 1.15 ? "IV cara → sesgo vendedor" : ivRatio < 0.85 ? "IV barata → sesgo comprador" : "IV en línea con MC"
+        ivCol = ivIn <= 0 ? colNeu : ivRatio > 1.15 ? colDn : ivRatio < 0.85 ? colUp : colNeu
+        txtW = color.new(color.white, 0)
+
+        f_hdr(0, "SEÑAL | h=" + str.tostring(horizon) + " barras" + (off > 0 ? " | anclada −" + str.tostring(off) : ""))
+        f_row(1, "Sesgo", bias + " (" + f_num(pUp) + "% sube)", bc)
+        f_row(2, "Mediana", f_lvl(p50, price), bc)
+        f_row(3, "Próximo nivel", nextTxt, bc)
+
+        f_hdr(4, "ESTADÍSTICAS EMPÍRICAS (" + (useVis ? "visibles, " : "manual, ") + "n=" + str.tostring(nS) + ")")
+        f_row(5, "Precio de referencia", str.tostring(price, format.mintick), txtW)
+        f_row(6, "Media anualizada", f_num(meanA * 100.0) + "%", meanA >= 0 ? colUp : colDn)
+        f_row(7, "Volatilidad anualizada", f_num(volA * 100.0) + "%", txtW)
+        f_row(8, "Ratio de Sharpe", f_num(sharpe), sharpe > 1 ? colUp : colNeu)
+        f_row(9, "VaR 5% (1 barra)", f_num(var95 * 100.0) + "%", colDn)
+        f_row(10, "Skew / Curtosis exc.", f_num(skew) + " / " + f_num(kurt), txtW)
+        f_row(11, "Jarque-Bera (p-value)", f_num(jb) + " (" + str.tostring(pJB, "0.0000") + ")", txtW)
+        f_row(12, "¿Distribución normal?", isNorm ? "Sí" : "No (colas gruesas/asimetría)", isNorm ? colUp : colDn)
+
+        f_hdr(13, "ESCENARIOS POR UNIDAD (1 barra)")
+        f_row(14, "Pérdida máx. (VaR 5%)", f_num(maxLoss), colDn)
+        f_row(15, "Pérdida esperada", f_num(expLoss), colDn)
+        f_row(16, "Ganancia esperada", f_num(expGain), colUp)
+        f_row(17, "Ganancia máxima", f_num(maxGain), colUp)
+        f_row(18, "Escenario más probable", f_num(likely), likely >= 0 ? colUp : colDn)
+
+        f_hdr(19, "MONTECARLO (" + str.tostring(nSims) + " sims)")
+        f_row(20, "Método", modo, txtW)
+        f_row(21, "P(sube) / P(baja)", f_num(pUp) + "% / " + f_num(100.0 - pUp) + "%", bc)
+        f_row(22, "Media terminal", f_lvl(meanTerm, price), txtW)
+        f_row(23, "Rango " + str.tostring(conf, "0.#") + "%", str.tostring(loP, format.mintick) + " – " + str.tostring(hiP, format.mintick), txtW)
+        f_row(24, "Rango P25–P75", str.tostring(p25, format.mintick) + " – " + str.tostring(p75, format.mintick), txtW)
+        f_row(25, "Mov. esperado (MAD)", "±" + str.tostring(mad, format.mintick) + " (" + f_num(mad / price * 100.0) + "%)", txtW)
+        f_row(26, "P(toque) techo / piso", f_num(pTouchHi) + "% / " + f_num(pTouchLo) + "%", txtW)
+
+        f_hdr(27, "OPCIONES")
+        f_row(28, "Strikes vendidos", "Put ≤ " + str.tostring(loP, format.mintick) + " | Call ≥ " + str.tostring(hiP, format.mintick), txtW)
+        f_row(29, "Rango ±1σ MC", str.tostring(price * math.exp(-sdTerm), format.mintick) + " / " + str.tostring(price * math.exp(sdTerm), format.mintick), txtW)
+        f_row(30, "Volatilidad", ivTxt, txtW)
+        f_row(31, "Lectura de prima", ivVer, ivCol)
+        f_row(32, "Diagnóstico", diagOk ? "Favorable" : "No favorable", diagOk ? colUp : colDn)
+    else
+        table.clear(tbl, 0, 0, 1, 33)
+

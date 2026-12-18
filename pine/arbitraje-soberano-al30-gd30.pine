@@ -1,0 +1,106 @@
+//@version=5
+// ---------------------------------------------------------------------
+// Arbitraje soberano AL30 vs GD30 - estrategia de pares
+// ---------------------------------------------------------------------
+// Que hace: opera el spread entre el bono soberano en ley local (AL30,
+// la pata 1 es el activo del grafico) y su par en ley extranjera
+// (GD30D por defecto, input "Activo Pata 2"). Calcula un ratio movil
+// entre las dos patas y el z-score del spread: entra cuando el desvio
+// supera el gatillo y sale en la convergencia. Filtra por z-score de
+// volumen (evita rupturas y mercados sin movimiento) y por RSI del
+// spread.
+// Timeframe: diario (1D), que es la escala con la que se armo.
+// Como cargarlo: TradingView > Pine Editor > pegar > "Anadir al
+// grafico" sobre AL30 y elegir la pata 2 en los inputs.
+// ---------------------------------------------------------------------
+strategy("Arbitraje Soberano - AL30 vs GD30", overlay=false, initial_capital=1000, default_qty_type=strategy.cash, default_qty_value=1000, commission_type=strategy.commission.percent, commission_value=0.04)
+
+// ===================================================================
+// CONFIGURACIÓN DE INPUTS (SELECCIÓN DE TICKERS Y JURISDICCIÓN)
+// ===================================================================
+// Pata 1 será el activo principal del gráfico (por ejemplo, BCBA:AL30 o BCBA:AL30D)
+string ticker2_input = input.symbol("BCBA:GD30D", title="Activo Pata 2 (GD30 / GD30D)")
+
+int spread_window    = input.int(15, title="Ventana del Ratio de Cobertura")
+int zscore_window    = input.int(20, title="Ventana Z-Score del Spread")
+float entry_zscore   = input.float(2.0, title="Gatillo Entrada Z-Score")
+float exit_zscore    = input.float(0.1, title="Gatillo Salida (Convergencia)")
+
+// Filtros Cuantitativos de Volumen y Presión de Bloqueo
+int vol_window       = input.int(15, title="Ventana Z-Score Volumen")
+float max_vol_zscore = input.float(1.75, title="Máximo Volumen Z-Score (Filtro Ruptura)")
+float min_vol_zscore = input.float(-1.0, title="Mínimo Volumen Z-Score (Filtro Apatía)")
+int rsi_window       = input.int(7, title="Ventana RSI del Spread (Fuerza Relativa)")
+
+// ===================================================================
+// OBTENCIÓN DE DATOS SANEADOS
+// ===================================================================
+float close1 = close
+float vol1   = volume
+
+float close2 = request.security(ticker2_input, timeframe.period, close)
+float vol2   = request.security(ticker2_input, timeframe.period, volume)
+
+// ===================================================================
+// MODELADO MATEMÁTICO DEL SPREAD SOBERANO
+// ===================================================================
+// 1. Ratio Dinámico (Ratio de paridad histórica entre Ley Local y Ley Extranjera)
+float rolling_ratio = ta.sma(close1 / close2, spread_window)
+float spread = close1 - (close2 * rolling_ratio)
+
+// 2. Z-Score del Spread
+float spread_mean = ta.sma(spread, zscore_window)
+float spread_std  = ta.stdev(spread, zscore_window)
+float zscore_spread = (spread - spread_mean) / spread_std
+
+// 3. Filtro de Volumen Combinado (Filtra picos de volumen por desarme forzado de carteras)
+float vol_comb = vol1 + vol2
+float vol_mean = ta.sma(vol_comb, vol_window)
+float vol_std  = ta.stdev(vol_comb, vol_window)
+float zscore_volumen = (vol_comb - vol_mean) / vol_std
+
+// 4. RSI aplicado directamente sobre el Spread (Mide condiciones extremas de sobrecompra/sobreventa del spread)
+float rsi_spread = ta.rsi(spread, rsi_window)
+
+// ===================================================================
+// CONDICIONES OPERATIVAS Y FILTROS INSTITUCIONALES
+// ===================================================================
+// Evitamos operar si hay volumen extremo (pánico o intervención oficial en bonos)
+bool volumen_estable = zscore_volumen > min_vol_zscore and zscore_volumen < max_vol_zscore
+
+// SHORT SPREAD: AL30 está artificialmente "caro" respecto a GD30 (Se achica la brecha de legislación)
+// Estrategia: Vendemos AL30 y compramos GD30 de manera cruzada.
+bool cond_entrada_short = zscore_spread > entry_zscore and volumen_estable and rsi_spread > 70
+
+// LONG SPREAD: AL30 está "barato" respecto a GD30 (Se ensancha el spread legislativo)
+// Estrategia: Compramos AL30 y vendemos GD30.
+bool cond_entrada_long = zscore_spread < -entry_zscore and volumen_estable and rsi_spread < 30
+
+// Salida: El spread converge a su promedio histórico ponderado de corto plazo
+bool cond_salida = math.abs(zscore_spread) < exit_zscore
+
+// ===================================================================
+// SIMULACIÓN DE BACKTESTING
+// ===================================================================
+if (strategy.position_size == 0)
+    if (cond_entrada_short)
+        strategy.entry("Venta Spread (Short AL30 / Long GD30)", strategy.short)
+    
+    if (cond_entrada_long)
+        strategy.entry("Compra Spread (Long AL30 / Short GD30)", strategy.long)
+
+if (strategy.position_size != 0)
+    if (cond_salida)
+        strategy.close_all(comment="Convergencia Exitosa")
+
+// ===================================================================
+// INTERFAZ GRÁFICA INFERIOR
+// ===================================================================
+plot(zscore_spread, title="Z-Score Spread AL30/GD30", color=color.teal, linewidth=2)
+hline(entry_zscore, title="Gatillo Límite Superior", color=color.red, linestyle=hline.style_dashed)
+hline(-entry_zscore, title="Gatillo Límite Inferior", color=color.green, linestyle=hline.style_dashed)
+hline(0, title="Media Móvil de Paridad", color=color.gray)
+
+// Indicador visual en el gráfico si se activa el bloqueo por volatilidad institucional
+plotshape(zscore_volumen > max_vol_zscore ? zscore_spread : na, title="Bloqueo Volatilidad", style=shape.circle, location=location.absolute, color=color.orange, size=size.tiny)
+
